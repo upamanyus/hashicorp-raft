@@ -1890,6 +1890,73 @@ func TestRaft_SendSnapshotAndLogsFollower(t *testing.T) {
 	c.EnsureSame(t)
 }
 
+// TestRaft_InstallSnapshot_KeepsLatestConfiguration checks that a follower
+// which installs a snapshot and keeps the log entries after it uses the latest
+// configuration in its log, not the snapshot's.
+func TestRaft_InstallSnapshot_KeepsLatestConfiguration(t *testing.T) {
+	conf := inmemConfig(t)
+	// The test plays the leader: the follower must not start an election.
+	conf.HeartbeatTimeout = time.Hour
+	conf.ElectionTimeout = time.Hour
+	c := MakeClusterNoBootstrap(1, t, conf)
+	defer c.Close()
+	follower := c.rafts[0]
+
+	leaderAddr, leaderTrans := NewInmemTransport("")
+	leaderTrans.Connect(follower.localAddr, c.trans[0])
+	leaderID := ServerID(leaderAddr)
+	header := RPCHeader{
+		ProtocolVersion: ProtocolVersionMax,
+		ID:              []byte(leaderID),
+		Addr:            leaderTrans.EncodePeer(leaderID, leaderAddr),
+	}
+	c1 := Configuration{Servers: []Server{
+		{Suffrage: Voter, ID: leaderID, Address: leaderAddr},
+		{Suffrage: Voter, ID: follower.localID, Address: follower.localAddr},
+		{Suffrage: Voter, ID: "other", Address: "other"},
+	}}
+	c2 := c1.Clone()
+	c2.Servers = append(c2.Servers, Server{Suffrage: Voter, ID: "new", Address: "new"})
+
+	// The leader appends a command and then a configuration change adding a
+	// voter, and sends both to the follower; the response is lost.
+	var aeResp AppendEntriesResponse
+	require.NoError(t, leaderTrans.AppendEntries(follower.localID, follower.localAddr, &AppendEntriesRequest{
+		RPCHeader: header,
+		Term:      1,
+		Entries: []*Log{
+			{Index: 1, Term: 1, Type: LogConfiguration, Data: EncodeConfiguration(c1)},
+			{Index: 2, Term: 1, Type: LogCommand, Data: []byte("x")},
+			{Index: 3, Term: 1, Type: LogConfiguration, Data: EncodeConfiguration(c2)},
+		},
+		LeaderCommitIndex: 1,
+	}, &aeResp))
+	require.True(t, aeResp.Success)
+
+	// The leader commits the command without the follower, takes a snapshot
+	// at it, and sends the snapshot to the follower.
+	data, err := encodeMsgPack([][]byte{[]byte("x")})
+	require.NoError(t, err)
+	var isResp InstallSnapshotResponse
+	require.NoError(t, leaderTrans.InstallSnapshot(follower.localID, follower.localAddr, &InstallSnapshotRequest{
+		RPCHeader:          header,
+		SnapshotVersion:    SnapshotVersionMax,
+		Term:               1,
+		LastLogIndex:       2,
+		LastLogTerm:        1,
+		Configuration:      EncodeConfiguration(c1),
+		ConfigurationIndex: 1,
+		Size:               int64(data.Len()),
+	}, &isResp, data))
+	require.True(t, isResp.Success)
+	require.Equal(t, uint64(3), follower.LastIndex())
+
+	// The follower's latest configuration is the one at index 3, in its log.
+	future := follower.GetConfiguration()
+	require.NoError(t, future.Error())
+	require.Equal(t, c2, future.Configuration())
+}
+
 func TestRaft_ReJoinFollower(t *testing.T) {
 	// Enable operation after a remove.
 	conf := inmemConfig(t)
