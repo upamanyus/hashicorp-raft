@@ -2353,6 +2353,90 @@ func TestRaft_PreVoteAvoidElectionWithPartition(t *testing.T) {
 
 }
 
+// TestRaft_CandidateQuorumAfterConfigurationChange checks that a candidate wins
+// only with a majority of the voters it asks for votes, when its latest
+// configuration changes during its pre-vote. Here a TimeoutNow from the leader
+// reaches the candidate during its pre-vote, so it accepts the leader's next
+// AppendEntries without stepping down, and that adds a sixth voter. The
+// candidate then asks six voters and gets three votes: n2, n3 and n4, which do
+// not have the new configuration, can elect n2 in the same term.
+func TestRaft_CandidateQuorumAfterConfigurationChange(t *testing.T) {
+	conf := inmemConfig(t)
+	conf.LocalID = "c"
+	conf.ElectionTimeout = 10 * time.Second
+
+	_, trans := NewInmemTransport("c")
+	peers := map[ServerID]*InmemTransport{}
+	servers := []Server{{Voter, "c", "c"}}
+	for _, id := range []ServerID{"n1", "n2", "n3", "n4", "n5"} {
+		_, peer := NewInmemTransport(ServerAddress(id))
+		trans.Connect(peer.LocalAddr(), peer)
+		peer.Connect(trans.LocalAddr(), trans)
+		peers[id] = peer
+		servers = append(servers, Server{Voter, id, ServerAddress(id)})
+	}
+	header := func(id ServerID) RPCHeader {
+		return RPCHeader{ProtocolVersion: ProtocolVersionMax, ID: []byte(id), Addr: []byte(id)}
+	}
+	recv := func(id ServerID) RPC {
+		select {
+		case rpc := <-peers[id].Consumer():
+			return rpc
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no RPC from c at %s", id)
+			return RPC{}
+		}
+	}
+
+	// c, n1, n2, n3 and n4 are the voters; n1 leads term 1.
+	store := NewInmemStore()
+	snaps := NewInmemSnapshotStore()
+	require.NoError(t, BootstrapCluster(conf, store, store, snaps, trans, Configuration{Servers: servers[:5]}))
+	r, err := NewRaft(conf, &MockFSM{}, store, store, snaps, trans)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, r.Shutdown().Error()) }()
+
+	// c times out and starts a pre-vote for term 2.
+	preVotes := map[ServerID]RPC{}
+	for _, id := range []ServerID{"n1", "n2", "n3", "n4"} {
+		preVotes[id] = recv(id)
+		require.IsType(t, &RequestPreVoteRequest{}, preVotes[id].Command)
+	}
+
+	// n1 transfers leadership to c, which stays in its pre-vote.
+	require.NoError(t, peers["n1"].TimeoutNow("c", "c",
+		&TimeoutNowRequest{RPCHeader: header("n1")}, &TimeoutNowResponse{}))
+
+	// The transfer times out at n1, which adds n5 as a voter; c appends the entry.
+	var resp AppendEntriesResponse
+	require.NoError(t, peers["n1"].AppendEntries("c", "c", &AppendEntriesRequest{
+		RPCHeader:         header("n1"),
+		Term:              1,
+		PrevLogEntry:      1,
+		PrevLogTerm:       1,
+		Entries:           []*Log{{Index: 2, Term: 1, Type: LogConfiguration, Data: EncodeConfiguration(Configuration{Servers: servers})}},
+		LeaderCommitIndex: 1,
+	}, &resp))
+	require.True(t, resp.Success)
+	require.Equal(t, Candidate, r.State())
+
+	// n2 and n3 grant the pre-vote; c starts its election of term 2 among the six voters.
+	for _, id := range []ServerID{"n2", "n3", "n1", "n4"} {
+		rpc := preVotes[id]
+		rpc.Respond(&RequestPreVoteResponse{RPCHeader: header(id), Term: 1, Granted: id != "n1"}, nil)
+	}
+
+	// n1 and n5 vote for c; n2, n3 and n4 vote for n2.
+	for _, id := range []ServerID{"n1", "n2", "n3", "n4", "n5"} {
+		rpc := recv(id)
+		require.IsType(t, &RequestVoteRequest{}, rpc.Command)
+		rpc.Respond(&RequestVoteResponse{RPCHeader: header(id), Term: 2, Granted: id == "n1" || id == "n5"}, nil)
+	}
+
+	require.Never(t, func() bool { return r.State() == Leader }, time.Second, 10*time.Millisecond,
+		"c became leader of term 2 with three votes of six voters")
+}
+
 func TestRaft_VotingGrant_WhenLeaderAvailable(t *testing.T) {
 	conf := inmemConfig(t)
 	conf.ProtocolVersion = 3
