@@ -2170,6 +2170,112 @@ func TestRaft_VerifyLeader_PartialConnect(t *testing.T) {
 	}
 }
 
+// lagFSM is a MockFSM whose Apply of the command "w" first waits until
+// release is closed, as a slow FSM would.
+type lagFSM struct {
+	*MockFSM
+	reached chan struct{}
+	release chan struct{}
+}
+
+func (f *lagFSM) Apply(l *Log) interface{} {
+	if string(l.Data) == "w" {
+		close(f.reached)
+		<-f.release
+	}
+	return f.MockFSM.Apply(l)
+}
+
+func (f *lagFSM) Underlying() FSM { return f.MockFSM }
+
+// TestRaft_VerifyLeader_FSMLag checks that a read of the leader's FSM after a
+// Barrier in the leader's term and VerifyLeader sees every write that an
+// earlier read, at another server, returned.
+func TestRaft_VerifyLeader_FSMLag(t *testing.T) {
+	var fsms []*lagFSM
+	c := MakeClusterCustom(t, &MakeClusterOpts{
+		Peers:     3,
+		Bootstrap: true,
+		Conf:      inmemConfig(t),
+		MakeFSMFunc: func() FSM {
+			f := &lagFSM{MockFSM: &MockFSM{}, reached: make(chan struct{}), release: make(chan struct{})}
+			fsms = append(fsms, f)
+			return f
+		},
+	})
+	defer c.Close()
+
+	// A reader reads a server's FSM after a Barrier in the server's current
+	// term and VerifyLeader.
+	old := c.Leader()
+	oldTerm := old.getCurrentTerm()
+	if err := old.Barrier(0).Error(); err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	// Read 1 at the old leader passes its checks; it reads the FSM later.
+	if err := old.VerifyLeader().Error(); err != nil {
+		t.Fatalf("err: %v", err)
+	}
+
+	var oldFSM, newFSM *lagFSM
+	var next *Raft
+	for i, r := range c.rafts {
+		if r == old {
+			oldFSM = fsms[i]
+		} else if next == nil {
+			next, newFSM = r, fsms[i]
+		} else {
+			close(fsms[i].release)
+		}
+	}
+	close(oldFSM.release)
+	var once sync.Once
+	release := func() { once.Do(func() { close(newFSM.release) }) }
+	defer release()
+
+	if err := old.LeadershipTransferToServer(next.localID, next.localAddr).Error(); err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	if c.Leader() != next {
+		t.Fatalf("leadership was not transferred")
+	}
+	newTerm := next.getCurrentTerm()
+	if newTerm <= oldTerm {
+		t.Fatalf("new leader's term %d, old leader's %d", newTerm, oldTerm)
+	}
+	if err := next.Barrier(0).Error(); err != nil {
+		t.Fatalf("err: %v", err)
+	}
+
+	// The new leader commits "w"; the old leader, now a follower, applies it
+	// while the new leader's FSM is slow to.
+	next.Apply([]byte("w"), 0)
+	<-newFSM.reached
+	limit := time.Now().Add(c.longstopTimeout)
+	for len(oldFSM.Logs()) == 0 {
+		if time.Now().After(limit) {
+			t.Fatalf("the old leader did not apply w")
+		}
+		time.Sleep(c.conf.CommitTimeout)
+	}
+	// Read 1 reads the old leader's FSM and returns "w".
+	if logs := oldFSM.Logs(); string(logs[0]) != "w" {
+		t.Fatalf("read 1 returned %q", logs)
+	}
+
+	// Read 2 at the new leader, begun after read 1 returned, must see "w".
+	time.AfterFunc(100*time.Millisecond, release)
+	if err := next.VerifyLeader().Error(); err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	if next.getCurrentTerm() != newTerm {
+		t.Fatalf("the new leader's term changed")
+	}
+	if logs := newFSM.Logs(); len(logs) == 0 {
+		t.Fatalf("read 2 after VerifyLeader at the leader of term %d missed w, which read 1 returned", newTerm)
+	}
+}
+
 func TestRaft_NotifyCh(t *testing.T) {
 	ch := make(chan bool, 1)
 	conf := inmemConfig(t)
