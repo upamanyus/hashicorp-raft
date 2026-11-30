@@ -2396,7 +2396,8 @@ func TestRaft_CandidateQuorumAfterConfigurationChange(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { require.NoError(t, r.Shutdown().Error()) }()
 
-	// c times out and starts a pre-vote for term 2.
+	// c, n2, n3 and n4 stop hearing from n1; c times out first and starts a
+	// pre-vote for term 2.
 	preVotes := map[ServerID]RPC{}
 	for _, id := range []ServerID{"n1", "n2", "n3", "n4"} {
 		preVotes[id] = recv(id)
@@ -2407,7 +2408,8 @@ func TestRaft_CandidateQuorumAfterConfigurationChange(t *testing.T) {
 	require.NoError(t, peers["n1"].TimeoutNow("c", "c",
 		&TimeoutNowRequest{RPCHeader: header("n1")}, &TimeoutNowResponse{}))
 
-	// The transfer times out at n1, which adds n5 as a voter; c appends the entry.
+	// The transfer times out at n1, which adds n5 as a voter; the entry reaches
+	// only c (and n5), and c appends it.
 	var resp AppendEntriesResponse
 	require.NoError(t, peers["n1"].AppendEntries("c", "c", &AppendEntriesRequest{
 		RPCHeader:         header("n1"),
@@ -2420,16 +2422,20 @@ func TestRaft_CandidateQuorumAfterConfigurationChange(t *testing.T) {
 	require.True(t, resp.Success)
 	require.Equal(t, Candidate, r.State())
 
-	// n2 and n3 grant the pre-vote; c starts its election of term 2 among the six voters.
+	// n2 and n3 (no leader) grant the pre-vote, n1 (the leader) and n4 refuse;
+	// c starts its election of term 2 among the six voters.
 	for _, id := range []ServerID{"n2", "n3", "n1", "n4"} {
 		rpc := preVotes[id]
-		rpc.Respond(&RequestPreVoteResponse{RPCHeader: header(id), Term: 1, Granted: id != "n1"}, nil)
+		rpc.Respond(&RequestPreVoteResponse{RPCHeader: header(id), Term: 2, Granted: id == "n2" || id == "n3"}, nil)
 	}
 
-	// n1 and n5 vote for c; n2, n3 and n4 vote for n2.
+	// n1 and n5 vote for c, which they do because the request is from a
+	// leadership transfer; n2, n3 and n4 vote for n2.
 	for _, id := range []ServerID{"n1", "n2", "n3", "n4", "n5"} {
 		rpc := recv(id)
-		require.IsType(t, &RequestVoteRequest{}, rpc.Command)
+		req, ok := rpc.Command.(*RequestVoteRequest)
+		require.True(t, ok)
+		require.True(t, req.LeadershipTransfer)
 		rpc.Respond(&RequestVoteResponse{RPCHeader: header(id), Term: 2, Granted: id == "n1" || id == "n5"}, nil)
 	}
 
