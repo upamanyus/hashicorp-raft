@@ -3102,6 +3102,8 @@ func TestRaft_InstallSnapshot_InvalidPeers(t *testing.T) {
 // TestRaft_InstallSnapshot_DelayedAppendEntries checks that a follower that
 // installed a snapshot keeps the snapshot's configuration when an older
 // AppendEntries, delayed in the network, brings entries the snapshot covers.
+// The follower F joined with an empty log, so the leader's retry after F
+// rejected its first AppendEntries has prev = 0 and the whole log.
 func TestRaft_InstallSnapshot_DelayedAppendEntries(t *testing.T) {
 	conf := inmemConfig(t)
 	conf.HeartbeatTimeout = time.Minute // the follower stays a follower
@@ -3110,8 +3112,9 @@ func TestRaft_InstallSnapshot_DelayedAppendEntries(t *testing.T) {
 	defer c.Close()
 	follower := c.rafts[0]
 
-	// The test plays the leader A, whose log is 1: {A}, 2: {A, F},
-	// 3: {A, F, B}, all committed in term 1.
+	// The test plays the leader A, whose log is 1: {A} (bootstrap, term 1),
+	// 2: A's no-op as leader of term 2, 3: {A, F} (AddVoter F), 4: {A, F, B}
+	// (AddVoter B), all committed in term 2.
 	addrA, transA := NewInmemTransport("")
 	transA.Connect(follower.localAddr, c.trans[0])
 	a := Server{Suffrage: Voter, ID: "A", Address: addrA}
@@ -3122,29 +3125,31 @@ func TestRaft_InstallSnapshot_DelayedAppendEntries(t *testing.T) {
 	conf3 := Configuration{Servers: []Server{a, f, b}}
 	header := RPCHeader{ProtocolVersion: ProtocolVersionMax, ID: []byte("A"), Addr: []byte(addrA)}
 
-	// A sends entries 1-2; this request is delayed.
+	// A's retry to F, sent right after F joined: prev = 0, entries 1-3. This
+	// request is delayed.
 	delayed := &AppendEntriesRequest{
 		RPCHeader: header,
-		Term:      1,
+		Term:      2,
 		Entries: []*Log{
 			{Index: 1, Term: 1, Type: LogConfiguration, Data: EncodeConfiguration(conf1)},
-			{Index: 2, Term: 1, Type: LogConfiguration, Data: EncodeConfiguration(conf2)},
+			{Index: 2, Term: 2, Type: LogNoop},
+			{Index: 3, Term: 2, Type: LogConfiguration, Data: EncodeConfiguration(conf2)},
 		},
 		LeaderCommitIndex: 3,
 	}
 
-	// A sends its snapshot at index 3, with {A, F, B}.
+	// A sends its snapshot at index 4, with {A, F, B}.
 	var state bytes.Buffer
 	require.NoError(t, codec.NewEncoder(&state, &codec.MsgpackHandle{}).Encode([][]byte{}))
 	var snapResp InstallSnapshotResponse
 	require.NoError(t, transA.InstallSnapshot(f.ID, f.Address, &InstallSnapshotRequest{
 		RPCHeader:          header,
 		SnapshotVersion:    SnapshotVersionMax,
-		Term:               1,
-		LastLogIndex:       3,
-		LastLogTerm:        1,
+		Term:               2,
+		LastLogIndex:       4,
+		LastLogTerm:        2,
 		Configuration:      EncodeConfiguration(conf3),
-		ConfigurationIndex: 3,
+		ConfigurationIndex: 4,
 		Size:               int64(state.Len()),
 	}, &snapResp, &state))
 	require.True(t, snapResp.Success)
