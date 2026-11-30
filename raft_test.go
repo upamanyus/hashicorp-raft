@@ -2170,6 +2170,11 @@ func TestRaft_VerifyLeader_PartialConnect(t *testing.T) {
 	}
 }
 
+// TestRaft_VerifyLeader_RemovedLeader checks that VerifyLeader fails at a
+// leader that has removed itself (its removal not yet committed) once two of the
+// three remaining voters have elected a new leader: VerifyLeader must not count
+// the leader's own vote when the leader is not a voter of its latest
+// configuration.
 func TestRaft_VerifyLeader_RemovedLeader(t *testing.T) {
 	c := MakeCluster(4, t, inmemConfig(t))
 	defer c.Close()
@@ -2178,9 +2183,13 @@ func TestRaft_VerifyLeader_RemovedLeader(t *testing.T) {
 	followers := c.Followers()
 	a, b := followers[1], followers[2]
 
-	// a long lease keeps the leader in place while a and b elect a new leader
+	// longer timeouts (a valid configuration: the lease is at most the heartbeat
+	// timeout) keep the leader in place while a and b elect a new leader
 	cfg := leader.config()
+	cfg.HeartbeatTimeout = time.Second
+	cfg.ElectionTimeout = time.Second
 	cfg.LeaderLeaseTimeout = time.Second
+	require.NoError(t, ValidateConfig(&cfg))
 	leader.conf.Store(cfg)
 
 	// a's and b's responses to the leader are lost from now on
