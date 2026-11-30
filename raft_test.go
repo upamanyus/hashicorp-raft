@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/go-hclog"
+	"github.com/hashicorp/go-msgpack/v2/codec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -3096,6 +3097,65 @@ func TestRaft_InstallSnapshot_InvalidPeers(t *testing.T) {
 	resp := <-chResp
 	require.Error(t, resp.Error)
 	require.Contains(t, resp.Error.Error(), "failed to decode peers")
+}
+
+// TestRaft_InstallSnapshot_DelayedAppendEntries checks that a follower that
+// installed a snapshot keeps the snapshot's configuration when an older
+// AppendEntries, delayed in the network, brings entries the snapshot covers.
+func TestRaft_InstallSnapshot_DelayedAppendEntries(t *testing.T) {
+	conf := inmemConfig(t)
+	conf.HeartbeatTimeout = time.Minute // the follower stays a follower
+	conf.ElectionTimeout = time.Minute
+	c := MakeClusterNoBootstrap(1, t, conf)
+	defer c.Close()
+	follower := c.rafts[0]
+
+	// The test plays the leader A, whose log is 1: {A}, 2: {A, F},
+	// 3: {A, F, B}, all committed in term 1.
+	addrA, transA := NewInmemTransport("")
+	transA.Connect(follower.localAddr, c.trans[0])
+	a := Server{Suffrage: Voter, ID: "A", Address: addrA}
+	f := Server{Suffrage: Voter, ID: follower.localID, Address: follower.localAddr}
+	b := Server{Suffrage: Voter, ID: "B", Address: "B"}
+	conf1 := Configuration{Servers: []Server{a}}
+	conf2 := Configuration{Servers: []Server{a, f}}
+	conf3 := Configuration{Servers: []Server{a, f, b}}
+	header := RPCHeader{ProtocolVersion: ProtocolVersionMax, ID: []byte("A"), Addr: []byte(addrA)}
+
+	// A sends entries 1-2; this request is delayed.
+	delayed := &AppendEntriesRequest{
+		RPCHeader: header,
+		Term:      1,
+		Entries: []*Log{
+			{Index: 1, Term: 1, Type: LogConfiguration, Data: EncodeConfiguration(conf1)},
+			{Index: 2, Term: 1, Type: LogConfiguration, Data: EncodeConfiguration(conf2)},
+		},
+		LeaderCommitIndex: 3,
+	}
+
+	// A sends its snapshot at index 3, with {A, F, B}.
+	var state bytes.Buffer
+	require.NoError(t, codec.NewEncoder(&state, &codec.MsgpackHandle{}).Encode([][]byte{}))
+	var snapResp InstallSnapshotResponse
+	require.NoError(t, transA.InstallSnapshot(f.ID, f.Address, &InstallSnapshotRequest{
+		RPCHeader:          header,
+		SnapshotVersion:    SnapshotVersionMax,
+		Term:               1,
+		LastLogIndex:       3,
+		LastLogTerm:        1,
+		Configuration:      EncodeConfiguration(conf3),
+		ConfigurationIndex: 3,
+		Size:               int64(state.Len()),
+	}, &snapResp, &state))
+	require.True(t, snapResp.Success)
+
+	// The delayed request arrives.
+	var resp AppendEntriesResponse
+	require.NoError(t, transA.AppendEntries(f.ID, f.Address, delayed, &resp))
+
+	future := follower.GetConfiguration()
+	require.NoError(t, future.Error())
+	require.Equal(t, conf3, future.Configuration())
 }
 
 func TestRaft_VoteNotGranted_WhenNodeNotInCluster(t *testing.T) {
