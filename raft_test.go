@@ -2170,6 +2170,79 @@ func TestRaft_VerifyLeader_PartialConnect(t *testing.T) {
 	}
 }
 
+func TestRaft_VerifyLeader_RemovedLeader(t *testing.T) {
+	c := MakeCluster(4, t, inmemConfig(t))
+	defer c.Close()
+
+	leader := c.Leader()
+	followers := c.Followers()
+	a, b := followers[1], followers[2]
+
+	// a long lease keeps the leader in place while a and b elect a new leader
+	cfg := leader.config()
+	cfg.LeaderLeaseTimeout = time.Second
+	leader.conf.Store(cfg)
+
+	// a's and b's responses to the leader are lost from now on
+	done := make(chan struct{})
+	defer close(done)
+	leaderTrans := c.trans[c.IndexOf(leader)].(*InmemTransport)
+	for _, f := range []*Raft{a, b} {
+		to := c.trans[c.IndexOf(f)].(*InmemTransport)
+		_, proxy := NewInmemTransport("")
+		go func() {
+			for {
+				select {
+				case rpc := <-proxy.Consumer():
+					to.consumerCh <- RPC{Command: rpc.Command, Reader: rpc.Reader, RespChan: make(chan RPCResponse, 1)}
+				case <-done:
+					return
+				}
+			}
+		}()
+		leaderTrans.Disconnect(f.localAddr)
+		leaderTrans.Connect(f.localAddr, proxy)
+	}
+
+	// the leader removes itself: the three followers are the voters, so a and b are a quorum
+	// of the configuration once they have the entry, which cannot commit at the leader
+	leader.RemoveServer(leader.localID, 0, 0)
+	for _, f := range []*Raft{a, b} {
+		limit := time.Now().Add(c.longstopTimeout)
+		for inConfiguration(c.getConfiguration(f), leader.localID) {
+			if time.Now().After(limit) {
+				t.Fatalf("%v did not get the leader's removal", f.localID)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	// a and b elect a leader of a later term, which commits an entry
+	c.Partition([]ServerAddress{a.localAddr, b.localAddr})
+	var newLeader *Raft
+	limit := time.Now().Add(c.longstopTimeout)
+	for newLeader == nil {
+		if time.Now().After(limit) {
+			t.Fatalf("a and b elected no leader")
+		}
+		for _, f := range []*Raft{a, b} {
+			if f.State() == Leader && f.Apply([]byte("w"), 0).Error() == nil {
+				newLeader = f
+			}
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if leader.State() != Leader {
+		t.Fatalf("the old leader stepped down before the check")
+	}
+
+	// the old leader has the response of followers[0] only, one of the three voters
+	if err := leader.VerifyLeader().Error(); err == nil {
+		t.Fatalf("VerifyLeader succeeded at %v in term %d after %v was elected in term %d and committed an entry",
+			leader.localID, leader.getCurrentTerm(), newLeader.localID, newLeader.getCurrentTerm())
+	}
+}
+
 func TestRaft_NotifyCh(t *testing.T) {
 	ch := make(chan bool, 1)
 	conf := inmemConfig(t)
