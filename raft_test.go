@@ -2170,6 +2170,117 @@ func TestRaft_VerifyLeader_PartialConnect(t *testing.T) {
 	}
 }
 
+// TestRaft_VerifyLeader_StaleHeartbeat checks that VerifyLeader does not count
+// a response to a heartbeat sent before it was called. When that response
+// arrives, the follower may have helped elect a newer leader that committed a
+// write, and a read of the old leader's FSM would miss it.
+func TestRaft_VerifyLeader_StaleHeartbeat(t *testing.T) {
+	c := MakeCluster(3, t, inmemConfig(t))
+	defer c.Close()
+
+	leader := c.Leader()
+	followers := c.Followers()
+	a := followers[0]
+
+	// longer timeouts (a valid configuration: the lease is at most the heartbeat
+	// timeout) keep the leader in place while the followers elect a new leader
+	cfg := leader.config()
+	cfg.HeartbeatTimeout = time.Second
+	cfg.ElectionTimeout = time.Second
+	cfg.LeaderLeaseTimeout = time.Second
+	require.NoError(t, ValidateConfig(&cfg))
+	leader.conf.Store(cfg)
+
+	// the leader reaches a through a proxy, which holds back a's successful
+	// response to the next heartbeat and drops every message after it
+	type heldRPC struct {
+		rpc  RPC
+		resp RPCResponse
+	}
+	heldCh := make(chan heldRPC, 1)
+	done := make(chan struct{})
+	defer close(done)
+	to := c.trans[c.IndexOf(a)].(*InmemTransport)
+	_, proxy := NewInmemTransport("")
+	go func() {
+		for {
+			select {
+			case rpc := <-proxy.Consumer():
+				respCh := make(chan RPCResponse, 1)
+				to.consumerCh <- RPC{Command: rpc.Command, Reader: rpc.Reader, RespChan: respCh}
+				var resp RPCResponse
+				select {
+				case resp = <-respCh:
+				case <-done:
+					return
+				}
+				req, ok := rpc.Command.(*AppendEntriesRequest)
+				if ok && len(req.Entries) == 0 && req.PrevLogEntry == 0 && resp.Error == nil &&
+					resp.Response.(*AppendEntriesResponse).Success {
+					heldCh <- heldRPC{rpc, resp}
+					return
+				}
+				rpc.RespChan <- resp
+			case <-done:
+				return
+			}
+		}
+	}()
+	leaderTrans := c.trans[c.IndexOf(leader)].(*InmemTransport)
+	leaderTrans.Disconnect(a.localAddr)
+	leaderTrans.Connect(a.localAddr, proxy)
+
+	var held heldRPC
+	select {
+	case held = <-heldCh:
+	case <-time.After(c.longstopTimeout):
+		t.Fatalf("no heartbeat from the leader to %v", a.localID)
+	}
+	heldAt := time.Now()
+
+	// the leader is cut off; the followers elect a leader of a later term, which commits w
+	c.Partition([]ServerAddress{leader.localAddr})
+	var newLeader *Raft
+	limit := time.Now().Add(c.longstopTimeout)
+	for newLeader == nil {
+		if time.Now().After(limit) {
+			t.Fatalf("the followers elected no leader")
+		}
+		for _, f := range followers {
+			if f.State() == Leader && f.Apply([]byte("w"), 0).Error() == nil {
+				newLeader = f
+			}
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if leader.State() != Leader {
+		t.Fatalf("the old leader stepped down before the check")
+	}
+
+	// VerifyLeader at the old leader; once a second call has left verifyCh, the
+	// leader loop has registered the first one with every follower
+	verify := leader.VerifyLeader()
+	leader.VerifyLeader()
+	for len(leader.verifyCh) > 0 {
+		time.Sleep(time.Millisecond)
+	}
+	if time.Since(heldAt) > leaderTrans.timeout/2 {
+		t.Fatalf("inconclusive: the response was held close to the transport's timeout")
+	}
+
+	// a's response to the heartbeat sent before VerifyLeader arrives
+	held.rpc.RespChan <- held.resp
+	if err := verify.Error(); err == nil {
+		for _, l := range getMockFSM(c.fsms[c.IndexOf(leader)]).Logs() {
+			if string(l) == "w" {
+				return
+			}
+		}
+		t.Fatalf("a read of the leader's FSM after VerifyLeader at %v in term %d missed w, which %v committed in term %d before VerifyLeader was called",
+			leader.localID, leader.getCurrentTerm(), newLeader.localID, newLeader.getCurrentTerm())
+	}
+}
+
 func TestRaft_NotifyCh(t *testing.T) {
 	ch := make(chan bool, 1)
 	conf := inmemConfig(t)
