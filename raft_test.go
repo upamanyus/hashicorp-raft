@@ -1890,6 +1890,253 @@ func TestRaft_SendSnapshotAndLogsFollower(t *testing.T) {
 	c.EnsureSame(t)
 }
 
+// indexFSM is a MockFSM that also records the command it applied at each index.
+type indexFSM struct {
+	*MockFSM
+	mu   sync.Mutex
+	cmds map[uint64]string
+}
+
+func (f *indexFSM) Apply(l *Log) interface{} {
+	f.mu.Lock()
+	f.cmds[l.Index] = string(l.Data)
+	f.mu.Unlock()
+	return f.MockFSM.Apply(l)
+}
+
+func (f *indexFSM) applied(index uint64) (string, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cmd, ok := f.cmds[index]
+	return cmd, ok
+}
+
+func (f *indexFSM) Underlying() FSM { return f.MockFSM }
+
+// TestRaft_DeposedLeaderSnapshot checks that every server applies the same
+// command at each index when a leader that has stepped down still sends its
+// newest snapshot, of entries committed in a later term, to a follower in its
+// old term, and an AppendEntries it sent while it led reaches that follower
+// late.
+func TestRaft_DeposedLeaderSnapshot(t *testing.T) {
+	conf := inmemConfig(t)
+	conf.MaxAppendEntries = 2
+	var fsms []*indexFSM
+	c := MakeClusterCustom(t, &MakeClusterOpts{Peers: 6, Conf: conf, MakeFSMFunc: func() FSM {
+		fsms = append(fsms, &indexFSM{MockFSM: &MockFSM{}, cmds: map[uint64]string{}})
+		return fsms[len(fsms)-1]
+	}})
+	var proxies []*InmemTransport
+	defer func() {
+		for _, p := range proxies {
+			close(p.consumerCh)
+		}
+	}()
+	done := make(chan struct{}) // from then on, every RPC is lost
+	defer c.Close()
+	defer close(done)
+	waitFor := func(what string, cond func() bool) {
+		limit := time.Now().Add(c.longstopTimeout)
+		for !cond() {
+			if time.Now().After(limit) {
+				t.Fatalf("timed out waiting until %s", what)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	// Five voters; the sixth server, G, is added at the end.
+	var voters Configuration
+	for _, r := range c.rafts[:5] {
+		voters.Servers = append(voters.Servers, Server{Suffrage: Voter, ID: r.localID, Address: r.localAddr})
+	}
+	for _, r := range c.rafts[:5] {
+		require.NoError(t, r.BootstrapCluster(voters).Error())
+	}
+	G := c.rafts[5]
+
+	// Every RPC goes through a proxy in front of its target, which delivers it
+	// or loses it (the call fails) as the network of each step below does.
+	var mu sync.Mutex
+	var X, F, L *Raft
+	var late *AppendEntriesRequest
+	lost := map[*Raft]int{}
+	var tenthLoss time.Time
+	step := 0
+	deliver := func(from, to *Raft, cmd interface{}) bool {
+		ae, isAE := cmd.(*AppendEntriesRequest)
+		heartbeat := isAE && len(ae.Entries) == 0 && ae.PrevLogEntry == 0
+		switch {
+		case step == 0:
+			return true
+		case step == 1:
+			return from != X || to == F || heartbeat
+		case to == F:
+			if isAE && !heartbeat {
+				if lost[from]++; lost[from] == 10 {
+					tenthLoss = time.Now()
+				}
+				if late == nil && len(ae.Entries) == 2 && string(ae.Entries[1].Data) == "l1" {
+					late = ae
+				}
+			}
+			_, snapshot := cmd.(*InstallSnapshotRequest)
+			return snapshot && from == L
+		case from == F:
+			return false
+		case step == 2:
+			return from != X && to != X && (!isAE || heartbeat)
+		case from == L || to == L:
+			pastS := isAE && len(ae.Entries) > 0 && ae.Entries[len(ae.Entries)-1].Index > 6 && L.LastIndex() >= 6
+			return step == 4 && (from == X || to == X) && !pastS
+		}
+		return true
+	}
+	for i, to := range c.rafts {
+		_, proxy := NewInmemTransport("")
+		proxies = append(proxies, proxy)
+		for j, tr := range c.trans {
+			if j != i {
+				tr.Connect(to.localAddr, proxy)
+			}
+		}
+		target := c.trans[i].(*InmemTransport)
+		go func() {
+			for rpc := range proxy.Consumer() {
+				var from *Raft
+				for _, r := range c.rafts {
+					if r.localID == ServerID(rpc.Command.(WithRPCHeader).GetRPCHeader().ID) {
+						from = r
+					}
+				}
+				mu.Lock()
+				ok := deliver(from, to, rpc.Command)
+				delayed := rpc.Command == late
+				mu.Unlock()
+				if delayed {
+					continue // the sender times out; the test delivers it in step 6
+				}
+				resp := RPCResponse{Response: &AppendEntriesResponse{}, Error: errors.New("lost")}
+				respCh := make(chan RPCResponse, 1)
+				if ok {
+					select {
+					case target.consumerCh <- RPC{Command: rpc.Command, Reader: rpc.Reader, RespChan: respCh}:
+						select {
+						case resp = <-respCh:
+						case <-done:
+						}
+					case <-done:
+					}
+				}
+				rpc.RespChan <- resp
+			}
+		}()
+	}
+	setStep := func(s int) {
+		mu.Lock()
+		step = s
+		mu.Unlock()
+	}
+
+	X = c.Leader()
+	for _, r := range c.rafts[:5] {
+		if r != X {
+			F = r
+			break
+		}
+	}
+	waitFor("every voter holds X's no-op", func() bool {
+		for _, r := range c.rafts[:5] {
+			if r.LastIndex() != 2 {
+				return false
+			}
+		}
+		return true
+	})
+
+	// 1. X appends c1..c4 at 3..6. Only F receives them.
+	setStep(1)
+	for i := 1; i <= 4; i++ {
+		X.Apply([]byte(fmt.Sprintf("c%d", i)), 0)
+	}
+	waitFor("F holds c1..c4", func() bool { return F.LastIndex() == 6 })
+
+	// 2. X and F are cut off. Among the three others only heartbeats get
+	// through: one of them, L, is elected and commits nothing. L appends l1.
+	// Its AppendEntries to F are lost, but one carrying L's no-op and l1 at
+	// 3..4 is delayed. After ten losses L's replication to F backs off for
+	// 2.56s.
+	setStep(2)
+	waitFor("one of the three others leads", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, r := range c.rafts[:5] {
+			if r != X && r != F && r.State() == Leader {
+				L = r
+			}
+		}
+		return L != nil
+	})
+	L.Apply([]byte("l1"), 0)
+	waitFor("ten of L's AppendEntries to F are lost", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return lost[L] == 10 && late != nil
+	})
+	wake := tenthLoss.Add(backoff(failureWait, 10, maxFailureScale))
+
+	// 3. L is cut off from X and the two others, and steps down. X is
+	// elected and commits a no-op at 7, and with it c1..c4.
+	setStep(3)
+	waitFor("X commits its no-op", func() bool {
+		return L.State() != Leader && X.State() == Leader && X.getCommitIndex() >= 7
+	})
+	term := X.getCurrentTerm()
+
+	// 4. X reaches L, which stores and applies c1..c4 (X's entry 7 does not
+	// reach L). L takes a snapshot at 6 and removes 1..6 from its log.
+	setStep(4)
+	waitFor("L applies c1..c4", func() bool { return L.AppliedIndex() == 6 })
+	cfg := L.ReloadableConfig()
+	cfg.TrailingLogs = 0
+	require.NoError(t, L.ReloadConfig(cfg))
+	require.NoError(t, L.Snapshot().Error())
+	mu.Lock()
+	if lost[L] != 10 || time.Now().After(wake) {
+		t.Fatalf("L's replication to F resumed before L's snapshot")
+	}
+	mu.Unlock()
+
+	// 5. L's replication to F wakes up and cannot find entry 2 in L's log.
+	// It sends L's snapshot to F in L's old term, and F installs it.
+	limit := wake.Add(time.Second)
+	for F.AppliedIndex() < 6 && time.Now().Before(limit) {
+		time.Sleep(time.Millisecond)
+	}
+	if F.AppliedIndex() < 6 {
+		t.Logf("L sent no snapshot to F")
+	}
+
+	// 6. The AppendEntries delayed in step 2 reaches F.
+	respCh := make(chan RPCResponse, 1)
+	c.trans[c.IndexOf(F)].(*InmemTransport).consumerCh <- RPC{Command: late, RespChan: respCh}
+	require.NoError(t, (<-respCh).Error)
+
+	// 7. The network heals. X brings F up to date and hands it leadership,
+	// and F adds G as a nonvoter.
+	setStep(0)
+	waitFor("X's no-op reaches F", func() bool { return F.LastIndex() >= 7 })
+	require.NoError(t, X.LeadershipTransferToServer(F.localID, F.localAddr).Error())
+	waitFor("F leads", func() bool { return F.State() == Leader })
+	require.NoError(t, F.AddNonvoter(G.localID, G.localAddr, 0, 0).Error())
+	waitFor("G applies index 4", func() bool { _, ok := fsms[5].applied(4); return ok })
+	g, _ := fsms[5].applied(4)
+	x, _ := fsms[c.IndexOf(X)].applied(4)
+	if g != x {
+		t.Fatalf("at index 4 the new server applied %q, but the leader of term %d applied %q", g, term, x)
+	}
+}
+
 func TestRaft_ReJoinFollower(t *testing.T) {
 	// Enable operation after a remove.
 	conf := inmemConfig(t)
