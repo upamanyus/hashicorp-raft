@@ -2260,6 +2260,186 @@ func TestRaft_AppendEntry(t *testing.T) {
 	require.True(t, resp2.Success)
 }
 
+// slowLogStore is an InmemStore whose first read of entry slow waits until
+// release is closed, as a slow disk would.
+type slowLogStore struct {
+	*InmemStore
+	slow    uint64
+	armed   atomic.Bool
+	reached chan struct{}
+	release chan struct{}
+}
+
+func (s *slowLogStore) GetLog(index uint64, log *Log) error {
+	if index == s.slow && s.armed.CompareAndSwap(true, false) {
+		close(s.reached)
+		<-s.release
+	}
+	return s.InmemStore.GetLog(index, log)
+}
+
+// noPipelineTransport is an InmemTransport without pipelining.
+type noPipelineTransport struct{ *InmemTransport }
+
+func (noPipelineTransport) AppendEntriesPipeline(ServerID, ServerAddress) (AppendPipeline, error) {
+	return nil, ErrPipelineReplicationNotSupported
+}
+
+// indexFSM is a MockFSM that records the command applied at each index.
+type indexFSM struct {
+	*MockFSM
+	mu      sync.Mutex
+	applied map[uint64]string
+}
+
+func (f *indexFSM) Apply(l *Log) interface{} {
+	f.mu.Lock()
+	f.applied[l.Index] = string(l.Data)
+	f.mu.Unlock()
+	return f.MockFSM.Apply(l)
+}
+
+func (f *indexFSM) at(index uint64) (string, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cmd, ok := f.applied[index]
+	return cmd, ok
+}
+
+// TestRaft_DeposedLeaderReplication checks that no two servers apply different
+// commands at one index when a leader steps down, and a newer leader rewrites
+// its log, while its replication goroutine builds an AppendEntries.
+func TestRaft_DeposedLeaderReplication(t *testing.T) {
+	conf := inmemConfig(t)
+	conf.HeartbeatTimeout = 500 * time.Millisecond
+	conf.ElectionTimeout = 500 * time.Millisecond
+	conf.LeaderLeaseTimeout = 500 * time.Millisecond
+	// One entry per request: only s1's replication goroutine for s2 reads entry 5.
+	conf.MaxAppendEntries = 1
+	var fsms []*indexFSM
+	c := MakeClusterCustom(t, &MakeClusterOpts{Peers: 5, Conf: conf, MakeFSMFunc: func() FSM {
+		fsms = append(fsms, &indexFSM{MockFSM: &MockFSM{}, applied: map[uint64]string{}})
+		return fsms[len(fsms)-1]
+	}})
+	defer c.Close()
+
+	// s1 runs with a slow log store and a transport without pipelining.
+	cfg := c.rafts[0].config()
+	require.NoError(t, ValidateConfig(&cfg))
+	require.NoError(t, c.rafts[0].Shutdown().Error())
+	c.FullyConnect()
+	store := &slowLogStore{InmemStore: c.stores[0], slow: 5, reached: make(chan struct{}), release: make(chan struct{})}
+	store.armed.Store(true)
+	var once sync.Once
+	release := func() { once.Do(func() { close(store.release) }) }
+	defer release()
+	s1, err := NewRaft(&cfg, c.fsms[0], store, c.stores[0], c.snaps[0], noPipelineTransport{c.trans[0].(*InmemTransport)})
+	require.NoError(t, err)
+	c.rafts[0] = s1
+	s2, others := c.rafts[1], c.rafts[2:]
+	var configuration Configuration
+	for _, r := range c.rafts {
+		configuration.Servers = append(configuration.Servers, Server{Suffrage: Voter, ID: r.localID, Address: r.localAddr})
+	}
+	waitFor := func(what string, cond func() bool) {
+		for limit := time.Now().Add(c.longstopTimeout); !cond(); time.Sleep(time.Millisecond) {
+			if time.Now().After(limit) {
+				t.Fatalf("timed out waiting for %s", what)
+			}
+		}
+	}
+	leaderAfter := func(term uint64) (l *Raft) {
+		waitFor(fmt.Sprintf("a leader after term %d", term), func() bool {
+			for _, r := range others {
+				if r.State() == Leader && r.getCurrentTerm() > term {
+					l = r
+				}
+			}
+			return l != nil
+		})
+		return l
+	}
+
+	// 1. s1 leads term 2; every server stores 1 = configuration, 2 = no-op.
+	require.NoError(t, s1.BootstrapCluster(configuration).Error())
+	waitFor("every server to store index 2", func() bool {
+		for _, r := range c.rafts {
+			if r.LastIndex() != 2 {
+				return false
+			}
+		}
+		return true
+	})
+	term2 := s1.getCurrentTerm()
+
+	// 2. {s1, s2} | {s3, s4, s5}. s2 stores A1 at 3 and A2 at 4. s1 appends A3
+	// at 5; its replication goroutine for s2 reads entry 4, then entry 5 slowly.
+	c.Partition([]ServerAddress{others[0].localAddr, others[1].localAddr, others[2].localAddr})
+	s1.Apply([]byte("A1"), 0)
+	s1.Apply([]byte("A2"), 0)
+	waitFor("s2 to store A2", func() bool { return s2.LastIndex() == 4 })
+	s1.Apply([]byte("A3"), 0)
+	<-store.reached
+	c.Disconnect(s1.localAddr)
+
+	// 3. s3..s5 elect a leader of term 3. It commits B1 at 4 and B2 at 5, and
+	// hands leadership to another of them, in term 4.
+	l3 := leaderAfter(term2)
+	require.NoError(t, l3.Apply([]byte("B1"), 0).Error())
+	require.NoError(t, l3.Apply([]byte("B2"), 0).Error())
+	require.Equal(t, uint64(5), l3.LastIndex())
+	term3 := l3.getCurrentTerm()
+	next := others[0]
+	if next == l3 {
+		next = others[1]
+	}
+	require.NoError(t, l3.LeadershipTransferToServer(next.localID, next.localAddr).Error())
+	l4 := leaderAfter(term3)
+
+	// 4. s1 rejoins s3..s5; the leader of term 4 replaces s1's entries 3..5.
+	for _, o := range others {
+		c.trans[0].Connect(o.localAddr, c.trans[c.IndexOf(o)])
+		c.trans[c.IndexOf(o)].Connect(s1.localAddr, c.trans[0])
+	}
+	waitFor("s1 to store B2 at 5", func() bool {
+		var l Log
+		return c.stores[0].GetLog(5, &l) == nil && string(l.Data) == "B2"
+	})
+
+	// 5. s1 reaches s2 again, and the slow read returns B2. s2 is still in term 2.
+	c.trans[0].Connect(s2.localAddr, c.trans[1])
+	release()
+	for limit := time.Now().Add(time.Second); s2.LastIndex() < 5 && time.Now().Before(limit); {
+		time.Sleep(time.Millisecond)
+	}
+	require.Equal(t, term2, s2.getCurrentTerm())
+
+	// 6. s2 reaches the leader of term 4, which commits C.
+	c.trans[1].Connect(l4.localAddr, c.trans[c.IndexOf(l4)])
+	c.trans[c.IndexOf(l4)].Connect(s2.localAddr, c.trans[1])
+	f := l4.Apply([]byte("C"), 0)
+	require.NoError(t, f.Error())
+	waitFor("every server to apply C", func() bool {
+		for _, fsm := range fsms {
+			if _, ok := fsm.at(f.Index()); !ok {
+				return false
+			}
+		}
+		return true
+	})
+	for i := uint64(1); i < f.Index(); i++ {
+		for a := range fsms {
+			for b := a + 1; b < len(fsms); b++ {
+				x, okX := fsms[a].at(i)
+				y, okY := fsms[b].at(i)
+				if okX && okY && x != y {
+					t.Fatalf("s%d applied %q and s%d applied %q at index %d", a+1, x, b+1, y, i)
+				}
+			}
+		}
+	}
+}
+
 // TestRaft_PreVoteMixedCluster focus on testing a cluster with
 // a mix of nodes that have pre-vote activated and deactivated.
 // Once the cluster is created, we force an election by partioning the leader
