@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2258,6 +2259,171 @@ func TestRaft_AppendEntry(t *testing.T) {
 	}
 
 	require.True(t, resp2.Success)
+}
+
+// slowReadStore is an InmemStore whose first read of entry index by
+// pipelineSend waits until release is closed, as a slow disk could.
+type slowReadStore struct {
+	*InmemStore
+	index   uint64
+	once    sync.Once
+	blocked chan struct{}
+	release chan struct{}
+}
+
+func (s *slowReadStore) GetLog(index uint64, log *Log) error {
+	if index == s.index && strings.Contains(string(debug.Stack()), ".pipelineSend(") {
+		s.once.Do(func() {
+			close(s.blocked)
+			<-s.release
+		})
+	}
+	return s.InmemStore.GetLog(index, log)
+}
+
+// TestRaft_DeposedLeaderPipeline checks that no two servers apply different
+// commands at one index when a leader steps down, and a newer leader rewrites
+// its log, while it builds a pipelined AppendEntries.
+func TestRaft_DeposedLeaderPipeline(t *testing.T) {
+	conf := inmemConfig(t)
+	conf.HeartbeatTimeout = 500 * time.Millisecond
+	conf.ElectionTimeout = 500 * time.Millisecond
+	conf.LeaderLeaseTimeout = 500 * time.Millisecond
+	// One entry per request: replication to the servers that do not store A1
+	// then never reads past entry 3.
+	conf.MaxAppendEntries = 1
+	c := MakeClusterNoBootstrap(5, t, conf)
+	defer c.Close()
+
+	// Restart s1 on the slow store, and bootstrap the cluster through it only,
+	// so that s1 leads the first term.
+	store := &slowReadStore{InmemStore: c.stores[0], index: 5, blocked: make(chan struct{}), release: make(chan struct{})}
+	var once sync.Once
+	release := func() { once.Do(func() { close(store.release) }) }
+	defer release()
+	cfg := c.rafts[0].config()
+	require.NoError(t, ValidateConfig(&cfg))
+	require.NoError(t, c.rafts[0].Shutdown().Error())
+	_, trans := NewInmemTransport(c.rafts[0].localAddr)
+	s1, err := NewRaft(&cfg, c.fsms[0], store, c.stores[0], c.snaps[0], trans)
+	require.NoError(t, err)
+	c.rafts[0], c.trans[0] = s1, trans
+	c.FullyConnect()
+	var servers []Server
+	for _, r := range c.rafts {
+		servers = append(servers, Server{Suffrage: Voter, ID: r.localID, Address: r.localAddr})
+	}
+	require.NoError(t, s1.BootstrapCluster(Configuration{Servers: servers}).Error())
+
+	waitFor := func(what string, cond func() bool) {
+		limit := time.Now().Add(c.longstopTimeout)
+		for !cond() {
+			if time.Now().After(limit) {
+				t.Fatalf("timed out waiting for %s", what)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	entry := func(r *Raft, index uint64) (l Log) {
+		_ = c.stores[c.IndexOf(r)].GetLog(index, &l)
+		return l
+	}
+	require.Equal(t, s1, c.Leader())
+	oldTerm := s1.getCurrentTerm()
+	waitFor("every server to store s1's first entries", func() bool {
+		for _, r := range c.rafts {
+			if r.LastIndex() != 2 {
+				return false
+			}
+		}
+		return true
+	})
+
+	// s1 and s2 are cut off from the others. s2 stores A1 and A2. s1 appends
+	// A3, and pipelineSend for s2 reads entry 4, then waits reading entry 5.
+	s2, others := c.rafts[1], c.rafts[2:]
+	c.Partition([]ServerAddress{others[0].localAddr, others[1].localAddr, others[2].localAddr})
+	s1.Apply([]byte("A1"), 0)
+	s1.Apply([]byte("A2"), 0)
+	waitFor("s2 to store A1 and A2", func() bool { return s2.LastIndex() == 4 })
+	s1.Apply([]byte("A3"), 0)
+	select {
+	case <-store.blocked:
+	case <-time.After(c.longstopTimeout):
+		t.Fatalf("timed out waiting for pipelineSend to read entry 5")
+	}
+	c.trans[1].Disconnect(s1.localAddr)
+
+	// The others elect a leader, which commits B1 and B2 at 4 and 5, and then
+	// transfers leadership.
+	var l3, l4 *Raft
+	waitFor("a leader among the others", func() bool {
+		for _, r := range others {
+			if r.State() == Leader {
+				l3 = r
+			}
+		}
+		return l3 != nil
+	})
+	for k := 1; l3.LastIndex() < 5; k++ {
+		require.NoError(t, l3.Apply([]byte(fmt.Sprintf("B%d", k)), 0).Error())
+	}
+	require.Equal(t, uint64(5), l3.LastIndex())
+	l4 = others[0]
+	if l4 == l3 {
+		l4 = others[1]
+	}
+	require.NoError(t, l3.LeadershipTransferToServer(l4.localID, l4.localAddr).Error())
+	waitFor("the transfer", func() bool { return l4.State() == Leader })
+
+	// s1 rejoins the others and replaces its entries 3 to 5 with theirs.
+	for _, r := range others {
+		trans.Connect(r.localAddr, c.trans[c.IndexOf(r)])
+		c.trans[c.IndexOf(r)].Connect(s1.localAddr, trans)
+	}
+	b2 := entry(l4, 5)
+	waitFor("s1 to store B2", func() bool { return bytes.Equal(entry(s1, 5).Data, b2.Data) })
+
+	// The read of entry 5 completes. s1, still in its old term in s2's eyes,
+	// sends s2 the request, and closes the pipeline.
+	require.Equal(t, oldTerm, s2.getCurrentTerm())
+	release()
+	waitFor("s1 to close its pipeline to s2", func() bool {
+		trans.RLock()
+		defer trans.RUnlock()
+		for _, p := range trans.pipelines {
+			p.shutdownLock.RLock()
+			open := !p.shutdown
+			p.shutdownLock.RUnlock()
+			if open {
+				return false
+			}
+		}
+		return true
+	})
+
+	// The leader reaches s2 and commits C.
+	c.trans[c.IndexOf(l4)].Connect(s2.localAddr, c.trans[1])
+	f := l4.Apply([]byte("C"), 0)
+	require.NoError(t, f.Error())
+	waitFor("every server to apply C", func() bool {
+		for _, fsm := range c.fsms {
+			logs := getMockFSM(fsm).Logs()
+			if len(logs) == 0 || string(logs[len(logs)-1]) != "C" {
+				return false
+			}
+		}
+		return true
+	})
+	for _, r := range c.rafts {
+		for i := uint64(1); i < f.Index(); i++ {
+			a, b := entry(r, i), entry(l4, i)
+			if a.Type == LogCommand && b.Type == LogCommand && !bytes.Equal(a.Data, b.Data) {
+				t.Fatalf("two servers applied different commands at index %d: s%d applied %q and s%d applied %q",
+					i, c.IndexOf(r)+1, a.Data, c.IndexOf(l4)+1, b.Data)
+			}
+		}
+	}
 }
 
 // TestRaft_PreVoteMixedCluster focus on testing a cluster with
