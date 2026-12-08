@@ -2170,6 +2170,182 @@ func TestRaft_VerifyLeader_PartialConnect(t *testing.T) {
 	}
 }
 
+// TestRaft_VerifyLeader_StaleSnapshotResponse checks that VerifyLeader does
+// not count a follower's response to an InstallSnapshot that the leader sent
+// before VerifyLeader was called. Here the follower has since helped elect a
+// new leader, which has committed an entry.
+func TestRaft_VerifyLeader_StaleSnapshotResponse(t *testing.T) {
+	conf := inmemConfig(t)
+	conf.TrailingLogs = 1
+	c := MakeCluster(3, t, conf)
+	defer c.Close()
+	leader := c.Leader()
+	term := leader.getCurrentTerm()
+	a := c.Followers()[0]
+
+	// The leader's requests to a go through a proxy. While a lags, the
+	// leader's AppendEntries to a are lost but its heartbeats arrive. Once a
+	// is cut off, every request fails. While trapping, a heartbeat first
+	// reports its arrival and waits for a token on release. a's response to
+	// an InstallSnapshot is passed on only when snapRelease is closed.
+	const connected, lagging, cut, trapping = 0, 1, 2, 3
+	var mode atomic.Int32
+	arrived, release := make(chan time.Time), make(chan struct{})
+	snapResp, snapRelease := make(chan *InstallSnapshotResponse, 1), make(chan struct{})
+	done := make(chan struct{})
+	defer close(done)
+	aTrans := c.trans[c.IndexOf(a)].(*InmemTransport)
+	relay := func(rpc RPC) {
+		m := mode.Load()
+		if _, ok := rpc.Command.(*InstallSnapshotRequest); ok {
+			respCh := make(chan RPCResponse, 1)
+			aTrans.consumerCh <- RPC{Command: rpc.Command, Reader: rpc.Reader, RespChan: respCh}
+			resp := <-respCh
+			snapResp <- resp.Response.(*InstallSnapshotResponse)
+			select {
+			case <-snapRelease:
+				rpc.RespChan <- resp
+			case <-done:
+			}
+			return
+		}
+		req := rpc.Command.(*AppendEntriesRequest)
+		heartbeat := len(req.Entries) == 0 && req.PrevLogEntry == 0 && req.LeaderCommitIndex == 0
+		switch {
+		case m == trapping && heartbeat:
+			select {
+			case arrived <- time.Now():
+			case <-done:
+				return
+			}
+			select {
+			case <-release:
+			case <-done:
+				return
+			}
+			fallthrough
+		case m >= cut:
+			rpc.Respond(&AppendEntriesResponse{}, errors.New("cut off"))
+		case m == lagging && !heartbeat:
+		default:
+			aTrans.consumerCh <- rpc
+		}
+	}
+	_, proxy := NewInmemTransport("")
+	go func() {
+		for {
+			select {
+			case rpc := <-proxy.Consumer():
+				go relay(rpc)
+			case <-done:
+				return
+			}
+		}
+	}()
+	leaderTrans := c.trans[c.IndexOf(leader)].(*InmemTransport)
+	leaderTrans.Disconnect(a.localAddr)
+	leaderTrans.Connect(a.localAddr, proxy)
+
+	// a lags. The leader commits entries with the other follower and takes a
+	// snapshot, which removes the entries a needs from its log.
+	mode.Store(lagging)
+	for i := 0; i < 5; i++ {
+		require.NoError(t, leader.Apply([]byte(fmt.Sprintf("x%d", i)), 0).Error())
+	}
+	require.NoError(t, leader.Snapshot().Error())
+	mode.Store(connected)
+
+	// The leader sends its snapshot to a. a installs it and answers success in
+	// the leader's term. The response is delayed.
+	var resp *InstallSnapshotResponse
+	select {
+	case resp = <-snapResp:
+	case <-time.After(c.longstopTimeout):
+		t.Fatalf("the leader sent no snapshot")
+	}
+	require.True(t, resp.Success)
+	require.Equal(t, term, resp.Term)
+
+	// The leader is cut off from both followers. Longer timeouts (a valid
+	// configuration) keep it leading while they elect a new leader, which
+	// commits w.
+	cfg := leader.config()
+	cfg.HeartbeatTimeout = 2 * time.Second
+	cfg.ElectionTimeout = 2 * time.Second
+	cfg.LeaderLeaseTimeout = 2 * time.Second
+	require.NoError(t, ValidateConfig(&cfg))
+	leader.conf.Store(cfg)
+	mode.Store(cut)
+	c.Partition([]ServerAddress{leader.localAddr})
+	leaderTrans.Connect(a.localAddr, proxy)
+	var newLeader *Raft
+	limit := time.Now().Add(c.longstopTimeout)
+	for newLeader == nil {
+		if time.Now().After(limit) {
+			t.Fatalf("the followers elected no leader")
+		}
+		for _, f := range c.rafts {
+			if f != leader && f.State() == Leader && f.Apply([]byte("w"), 0).Error() == nil {
+				newLeader = f
+			}
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if leader.State() != Leader || leader.getCurrentTerm() != term {
+		t.Fatalf("the old leader stepped down before the check")
+	}
+
+	// VerifyLeader is called while a heartbeat to a is held. That heartbeat
+	// fails when released. The next one comes sooner than the heartbeat timer
+	// allows only if VerifyLeader woke the heartbeat loop, which it does after
+	// adding its future to the ones a's next response answers.
+	mode.Store(trapping)
+	next := func() time.Time {
+		select {
+		case at := <-arrived:
+			return at
+		case <-time.After(c.longstopTimeout):
+			t.Fatalf("no heartbeat to a")
+			return time.Time{}
+		}
+	}
+	next()
+	verify := leader.VerifyLeader()
+	for {
+		released := time.Now()
+		release <- struct{}{}
+		if next().Sub(released) < cfg.HeartbeatTimeout/10 {
+			break
+		}
+	}
+
+	// That heartbeat fails too. Once the leader has seen it fail, the
+	// snapshot is its only request to a in flight.
+	failed := make(chan Observation, 1)
+	observer := NewObserver(failed, false, func(o *Observation) bool {
+		f, ok := o.Data.(FailedHeartbeatObservation)
+		return ok && f.PeerID == a.localID
+	})
+	leader.RegisterObserver(observer)
+	defer leader.DeregisterObserver(observer)
+	release <- struct{}{}
+	select {
+	case <-failed:
+	case <-time.After(c.longstopTimeout):
+		t.Fatalf("the heartbeat to a did not fail")
+	}
+
+	// a's response to the snapshot, sent before VerifyLeader was called,
+	// arrives.
+	close(snapRelease)
+	if verify.Error() == nil {
+		logs := getMockFSM(c.fsms[c.IndexOf(leader)]).Logs()
+		t.Fatalf("VerifyLeader succeeded at the leader of term %d after %v was elected in term %d "+
+			"and committed w; a read of its FSM after VerifyLeader returned %q, missing w",
+			term, newLeader.localID, newLeader.getCurrentTerm(), logs[len(logs)-1])
+	}
+}
+
 func TestRaft_NotifyCh(t *testing.T) {
 	ch := make(chan bool, 1)
 	conf := inmemConfig(t)
